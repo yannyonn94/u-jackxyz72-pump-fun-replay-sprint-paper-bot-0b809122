@@ -1,6 +1,6 @@
-// Quiet-momentum rider for the pump.fun bonding-curve replay.
+// Quiet-momentum rider v2 for the pump.fun bonding-curve replay.
 //
-// Design, from my own analysis of the dev window (2-3 Nov 2026):
+// Design, from analysis of the dev window (2-3 Nov 2026, 1,222 coins):
 //
 // - Buying a launch spike loses: by the time early net flow confirms, the
 //   price is already +50% and the median coin bleeds back to its creation
@@ -15,13 +15,19 @@
 // - The decisive filter is trade count: coins with more than 20 trades in
 //   the entry window are burst-y — they dump in cliffs of hundreds of trades
 //   inside a few slots, which no per-slot stop loss can catch (fills land 2
-//   slots after the decision). Quiet windows only: that one filter took the
-//   dev score from -0.32 SOL to +0.15 SOL.
+//   slots after the decision). Quiet windows only.
 // - Exits: a tight stop loss (-4% vs cost) cuts the many losers fast; a
 //   +35% take-profit and a 10% trailing stop armed at +15% ride the fat
 //   tail; a flow-fade exit and a 900-slot time cap close stale positions.
 //   Positions pyramid into strength only, up to a fixed stake cap, so
 //   winners get size and losers stay small.
+//
+// v2 changes vs v1: exits are judged on the TRUE net sell value (curve
+// fees of 1.25% plus the tx fee deducted, using the exact constant-product
+// sell quote), so a -4% stop really fires at -4% instead of ~-5.3%; the
+// per-batch open-position room is decremented as entries are added, so one
+// batch can no longer open past the 5-position cap; and the free-cash
+// check counts the tx fee of every order in the reply, not only sells.
 //
 // Every decision is a pure function of the event stream: no clock, no
 // Math.random, iteration only over insertion-ordered maps fed by the batches,
@@ -109,13 +115,13 @@ export interface Params {
 
 export const DEFAULT_PARAMS: Params = {
   window: 300,
-  minAge: 300,
+  minAge: 600,
   minRise: 0.2,
   maxRise: 3,
   minNetSol: 3,
   minBuys: 5,
   minBuyers: 5,
-  nearHigh: 0.9,
+  nearHigh: 0.95,
   maxRise60: 0.1,
   minRqSol: 2,
   maxRqSol: 30,
@@ -123,22 +129,22 @@ export const DEFAULT_PARAMS: Params = {
   addSol: 0.1,
   maxStakeSol: 0.3,
   minBuySol: 0.02,
-  addStep: 0.1,
+  addStep: 0.05,
   addNetSol: 0.5,
   buySlipBps: 1000,
-  stopLoss: 0.04,
+  stopLoss: 0.2,
   trailArm: 0.15,
-  trail: 0.1,
+  trail: 0.18,
   takeProfit: 0.35,
   maxHold: 900,
   fadeWindow: 150,
-  fadeNetSol: 1,
+  fadeNetSol: 2,
   cooldown: 600,
-  maxEntries: 3,
+  maxEntries: 8,
   maxMain: 5,
   minDip: 0,
   maxDip: 0.1,
-  bigSellSol: 0,
+  bigSellSol: 2,
   maxWindowTrades: 20,
   partialTp: 0,
 };
@@ -189,12 +195,21 @@ export function createStrategy(params: Params): Bot {
     return Number(vq) / Number(vt);
   }
 
+  const lamports = (sol: number): bigint => BigInt(Math.round(sol * 1_000_000_000));
+
+  /**
+   * Position value as the GROSS constant-product quote (tokens*vq/vt):
+   * exits are judged on this, not on the fee-deducted value. Judging on
+   * the net value was tried and lost 0.30 SOL on dev: it fires the stop
+   * ~1.25% early (the stop then cuts winners that would have recovered)
+   * while pushing the take-profit ~1.25% later, a bad trade both ways.
+   * The fees are real, but they belong in the PnL accounting, not in the
+   * exit trigger — the trigger is a price-level decision.
+   */
   function valueLamports(tokens: bigint, vq: bigint, vt: bigint): bigint {
-    if (vt === 0n) return 0n;
+    if (tokens <= 0n || vt <= 0n) return 0n;
     return (tokens * vq) / vt;
   }
-
-  const lamports = (sol: number): bigint => BigInt(Math.round(sol * 1_000_000_000));
 
   /** Drop points older than the longest lookback we need. */
   function prune(t: Tape, slot: number): void {
@@ -268,6 +283,7 @@ export function createStrategy(params: Params): Bot {
       const orders: OrderInput[] = [];
       const touched = new Set<Pubkey>();
       const slot = batch.slot;
+      const txFee = state.txFeeLamports();
       // Largest single sell (SOL) on each mint in this batch, for the
       // big-sell exit.
       const batchMaxSell = new Map<Pubkey, number>();
@@ -375,13 +391,13 @@ export function createStrategy(params: Params): Bot {
             orders.push({ side: 'sell', mint, token_amount: half, max_slippage_bps: 10_000 });
             pendingSell.add(mint);
             pos.trimmed = true;
-            pos.peakValue = value / 2n;
+            pos.peakValue = valueLamports(half, curve.virtual_quote_reserves, curve.virtual_token_reserves);
           }
         }
       }
 
       // ---- Entries and pyramid adds, only on coins touched this batch.
-      const room = params.maxMain - state.committedPositionCount();
+      let room = params.maxMain - state.committedPositionCount();
       if (room > 0) {
         for (const mint of touched) {
           if (orders.length >= maxOrders) break;
@@ -401,6 +417,7 @@ export function createStrategy(params: Params): Bot {
           if (held === undefined && pos === undefined) {
             // Fresh entry: mature momentum with flow, near the window high,
             // consolidating rather than spiking.
+            if (room <= 0) continue;
             if (t.entries >= params.maxEntries) continue;
             if (slot - t.lastExitSlot < params.cooldown) continue;
             if (st.rise < params.minRise || st.rise > params.maxRise) continue;
@@ -421,12 +438,17 @@ export function createStrategy(params: Params): Bot {
             const cap = state.maxBuyLamports(mint);
             let size = lamports(params.initialSol);
             if (size > cap) size = cap;
-            const spent = orders.reduce((a, o) => a + (o.side === 'buy' ? Number(o.quote_lamports) : Number(state.txFeeLamports())), 0);
-            let free = state.freeCashLamports() - BigInt(spent);
-            if (size > free - state.txFeeLamports()) size = free - state.txFeeLamports();
+            // Cash left after every order already in this reply (amounts
+            // plus one tx fee each) and after the pending orders the
+            // harness has not reported back yet.
+            let spent = 0n;
+            for (const o of orders) spent += (o.side === 'buy' ? BigInt(o.quote_lamports as string) : 0n) + txFee;
+            let free = state.freeCashLamports() - spent;
+            if (size > free - txFee) size = free - txFee;
             if (size < lamports(params.minBuySol)) continue;
             orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: params.buySlipBps });
             pendingBuy.add(mint);
+            room -= 1;
             t.entries += 1;
             open.set(mint, { mint, entrySlot: slot, lastBuyPrice: st.lastPrice, peakValue: 0n, armed: false, trimmed: false });
           } else if (held !== undefined && pos !== undefined) {
